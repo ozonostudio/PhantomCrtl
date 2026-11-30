@@ -15,11 +15,15 @@
 
 // Persisted settings path on the SD card.
 #define PHANTOM_CONFIG_PATH "/config/phantomctrl/config.ini"
+#define PHANTOM_STATUS_PATH "/config/phantomctrl/status.ini"
+#define PHANTOM_BUILD "v1.0.3-diagnostic"
 
 // Runtime state shared between the worker thread and (later) the IPC service.
 typedef struct {
     bool enabled;          // master on/off: feed the virtual pad
     bool virt_attached;    // is our virtual FullKey device currently attached
-    u32  wireless_count;   // number of real (non-handheld) pads seen
     u64  virt_handle;      // HiddbgHdlsHandle.handle of our virtual device
 } PhantomState;
+
+bool phantom_config_load(PhantomState *st);
+bool phantom_status_save(u64 tick, const char *status, unsigned slots);

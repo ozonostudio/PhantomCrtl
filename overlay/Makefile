@@ -19,7 +19,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 #---------------------------------------------------------------------------------
 APP_TITLE	:=	PhantomCtrl
 APP_AUTHOR	:=	PhantomCtrl
-APP_VERSION	:=	1.0.0
+APP_VERSION := 1.0.3-diag
 TARGET		:=	PhantomCtrl
 BUILD		:=	build
 SOURCES		:=	source
@@ -27,7 +27,8 @@ INCLUDES	:=	source
 NO_ICON		:=  1
 
 # This location should reflect where you place the libultrahand directory.
-include ${TOPDIR}/lib/libultrahand/ultrahand.mk
+LIBULTRAHAND ?= $(TOPDIR)/lib/libultrahand
+include $(LIBULTRAHAND)/ultrahand.mk
 
 
 #---------------------------------------------------------------------------------
@@ -50,7 +51,7 @@ CXXFLAGS	:= $(CFLAGS) -std=c++26 -Wno-dangling-else -fno-unwind-tables -fno-asyn
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	+=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS := -lnx
+LIBS := -lcurl -lminizip -lz -lmbedtls -lmbedx509 -lmbedcrypto -lnx
 
 CXXFLAGS += -fno-exceptions -ffunction-sections -fdata-sections -fno-rtti
 LDFLAGS += -Wl,--gc-sections -Wl,--as-needed
@@ -75,8 +76,8 @@ ifneq ($(BUILD),$(notdir $(CURDIR)))
 export OUTPUT	:=	$(CURDIR)/$(TARGET)
 export TOPDIR	:=	$(CURDIR)
 
-export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
-			$(foreach dir,$(DATA),$(CURDIR)/$(dir))
+export VPATH	:=	$(abspath $(SOURCES)) \
+			$(abspath $(DATA))
 
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
@@ -104,7 +105,7 @@ export OFILES_SRC	:=	$(CPPFILES:.cpp=.o) $(CFILES:.c=.o) $(SFILES:.s=.o)
 export OFILES 	:=	$(OFILES_BIN) $(OFILES_SRC)
 export HFILES_BIN	:=	$(addsuffix .h,$(subst .,_bin,$(BINFILES)))
 
-export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+export INCLUDE	:=	$(addprefix -I,$(abspath $(INCLUDES))) \
 			$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
 			-I$(CURDIR)/$(BUILD)
 

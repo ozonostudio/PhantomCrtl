@@ -14,3 +14,4 @@ overlay/build/
 overlay/*.elf
 overlay/*.ovl
 overlay/*.nacp
+/overlay/lib/libultrahand/

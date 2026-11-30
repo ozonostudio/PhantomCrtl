@@ -1,4 +1,6 @@
+#include <inttypes.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <switch.h>
@@ -15,7 +17,7 @@ extern "C" {
 // Sysmodules should not use applet*.
 u32 __nx_applet_type = AppletType_None;
 
-// Two FS sessions: one for the module, headroom for config IO.
+// The module performs SD I/O on its main thread.
 u32 __nx_fs_num_sessions = 1;
 
 void __libnx_initheap(void)
@@ -27,45 +29,45 @@ void __libnx_initheap(void)
     fake_heap_end   = inner_heap + sizeof(inner_heap);
 }
 
+static Result sm_rc, setsys_rc, firmware_rc, hid_rc, hiddbg_rc, fs_rc, mount_rc;
+
 void __appInit(void)
 {
-    Result rc;
+    sm_rc = smInitialize();
+    if (R_FAILED(sm_rc))
+        return;
 
-    rc = smInitialize();
-    if (R_FAILED(rc))
-        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_SM));
-
-    rc = setsysInitialize();
-    if (R_SUCCEEDED(rc)) {
+    setsys_rc = setsysInitialize();
+    if (R_SUCCEEDED(setsys_rc)) {
         SetSysFirmwareVersion fw;
-        rc = setsysGetFirmwareVersion(&fw);
-        if (R_SUCCEEDED(rc))
+        firmware_rc = setsysGetFirmwareVersion(&fw);
+        if (R_SUCCEEDED(firmware_rc))
             hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
         setsysExit();
     }
 
-    rc = hidInitialize();
-    if (R_FAILED(rc))
-        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_HID));
-
-    rc = hiddbgInitialize();
-    if (R_FAILED(rc))
-        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_HID));
-
-    rc = fsInitialize();
-    if (R_FAILED(rc))
-        diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_FS));
-    fsdevMountSdmc();
+    hid_rc = hidInitialize();
+    hiddbg_rc = hiddbgInitialize();
+    fs_rc = fsInitialize();
+    if (R_SUCCEEDED(fs_rc))
+        mount_rc = fsdevMountSdmc();
 
     smExit();
 }
 
 void __appExit(void)
 {
-    fsdevUnmountAll();
-    fsExit();
-    hiddbgExit();
-    hidExit();
+    if (R_FAILED(sm_rc))
+        return;
+    if (R_SUCCEEDED(fs_rc)) {
+        if (R_SUCCEEDED(mount_rc))
+            fsdevUnmountAll();
+        fsExit();
+    }
+    if (R_SUCCEEDED(hiddbg_rc))
+        hiddbgExit();
+    if (R_SUCCEEDED(hid_rc))
+        hidExit();
 }
 
 #ifdef __cplusplus
@@ -79,17 +81,33 @@ void __appExit(void)
 static PhantomState g_state = {
     .enabled       = true,   // feed the virtual pad by default
     .virt_attached = false,
-    .wireless_count = 0,
     .virt_handle   = 0,
 };
 
-HiddbgHdlsSessionId g_hdls_session; // non-static: used for HDLS calls
+static HiddbgHdlsSessionId g_hdls_session;
 static alignas(0x1000) u8  g_hdls_workbuffer[PHANTOM_HDLS_WORKBUFFER_SIZE];
-static bool g_hdls_ready = false;
-
-// Implemented in config.c
-bool phantom_config_load(PhantomState *st);
-void phantom_config_save(const PhantomState *st);
+static void diagnostic_log(const char *line)
+{
+    static bool limit_reached;
+    const char *path = "/config/phantomctrl/debug.log";
+    if (R_SUCCEEDED(sm_rc) && R_SUCCEEDED(fs_rc) && R_SUCCEEDED(mount_rc)) {
+        if (limit_reached)
+            return;
+        struct stat info;
+        if (stat(path, &info) == 0 && info.st_size + (off_t)strlen(line) > 131072) {
+            limit_reached = true;
+            return;
+        }
+        FILE *file = fopen(path, "a");
+        if (file) {
+            int written = fputs(line, file);
+            int closed = fclose(file);
+            if (written != EOF && closed == 0)
+                return;
+        }
+    }
+    svcOutputDebugString(line, strlen(line));
+}
 
 // Build the device descriptor for our virtual controller: a Pro-Controller-style
 // FullKey pad over Bluetooth, so games treat it like a real paired controller.
@@ -118,95 +136,177 @@ static Result phantom_attach_virtual(void)
     return rc;
 }
 
-static Result phantom_detach_virtual(void)
+int main(void)
 {
-    if (!g_state.virt_attached)
-        return 0;
-    HiddbgHdlsHandle handle = { .handle = g_state.virt_handle };
-    Result rc = hiddbgDetachHdlsVirtualDevice(handle);
-    g_state.virt_attached = false;
-    g_state.virt_handle   = 0;
-    return rc;
-}
+    char line[768];
+    const u32 firmware = hosversionGet();
+    snprintf(line, sizeof(line),
+             "\n%s firmware=%u.%u.%u sm=0x%08x setsys=0x%08x firmware_query=0x%08x "
+             "hid=0x%08x hiddbg=0x%08x fs=0x%08x mount_sd=0x%08x "
+             "(skipped if prerequisite failed)\n",
+             PHANTOM_BUILD, firmware >> 16, (firmware >> 8) & 255, firmware & 255,
+             sm_rc, setsys_rc, firmware_rc, hid_rc, hiddbg_rc, fs_rc, mount_rc);
+    const bool sd_ready = R_SUCCEEDED(sm_rc) && R_SUCCEEDED(fs_rc) && R_SUCCEEDED(mount_rc);
+    if (sd_ready)
+        mkdir("/config/phantomctrl", 0777);
+    diagnostic_log(line);
 
-// Count real (non-handheld, non-virtual) controllers currently connected.
-// Used only for overlay status display.
-static u32 phantom_count_wireless(void)
-{
-    u32 count = 0;
-    // Player slots No1..No8. A slot with a live styleset that isn't our
-    // virtual handheld source counts as a real wireless pad.
-    for (int i = HidNpadIdType_No1; i <= HidNpadIdType_No8; i++) {
-        u32 style = hidGetNpadStyleSet((HidNpadIdType)i);
-        if (style != 0)
-            count++;
+    if (R_FAILED(sm_rc))
+        return 1;
+
+    const bool hid_ready = R_SUCCEEDED(hid_rc);
+    const bool hdls_available = R_SUCCEEDED(hiddbg_rc);
+    Result ids_rc = 0, styles_rc = 0, work_rc = 0, attach_rc = 0;
+    u32 supported_styles = 0;
+    if (hdls_available) {
+        work_rc = hiddbgAttachHdlsWorkBuffer(&g_hdls_session, g_hdls_workbuffer,
+                                             sizeof(g_hdls_workbuffer));
+        snprintf(line, sizeof(line), "hiddbgAttachHdlsWorkBuffer=0x%08x\n", work_rc);
+        diagnostic_log(line);
     }
-    return count;
-}
+    if (hid_ready) {
+        // libnx's void wrapper may terminate on activation failure.
+        diagnostic_log("hidInitializeNpad begin\n");
+        hidInitializeNpad();
+        const HidNpadIdType ids[] = { HidNpadIdType_Handheld, HidNpadIdType_No1 };
+        ids_rc = hidSetSupportedNpadIdType(ids, sizeof(ids) / sizeof(ids[0]));
+        styles_rc = hidGetSupportedNpadStyleSet(&supported_styles);
+    }
+    if (sd_ready)
+        phantom_config_load(&g_state);
+    if (hdls_available && R_SUCCEEDED(work_rc))
+        attach_rc = phantom_attach_virtual();
+    snprintf(line, sizeof(line),
+             "npad_ready=%d ids_Handheld_No1=0x%08x get_supported_styles=0x%08x "
+             "style_mask=0x%08x hdls_available=%d work_buffer=0x%08x attach=0x%08x "
+             "handle=0x%016" PRIx64 "\n",
+             hid_ready, ids_rc, styles_rc, supported_styles, hdls_available,
+             work_rc, attach_rc, g_state.virt_handle);
+    diagnostic_log(line);
 
-int main(int argc, char* argv[])
-{
-    // Acquire the Hdls work buffer once. session_id is threaded through all
-    // later Hdls calls (required on [13.0.0+]).
-    Result rc = hiddbgAttachHdlsWorkBuffer(&g_hdls_session, g_hdls_workbuffer,
-                                           sizeof(g_hdls_workbuffer));
-    g_hdls_ready = R_SUCCEEDED(rc);
-
-    // Configure input reading for the built-in Handheld source.
-    hidInitializeNpad();
-    const HidNpadIdType ids[] = { HidNpadIdType_Handheld, HidNpadIdType_No1 };
-    hidSetSupportedNpadIdType(ids, sizeof(ids)/sizeof(ids[0]));
-
-    // Load persisted knobs at boot (if the overlay wrote them previously).
-    phantom_config_load(&g_state);
-
-    // Attach exactly once at startup. Toggling only controls what we feed.
-    // This avoids handle-leak crashes when "detach during toggle" is attempted.
-    if (g_hdls_ready)
-        phantom_attach_virtual();
-
-    // Config sync cadence: poll disk / write status every ~200ms, not every
-    // 5ms input frame. Counter derives the divisor from the intervals.
-    const u32 sync_every = (u32)(200000000ULL / PHANTOM_POLL_INTERVAL_NS);
-    u32 tick = 0;
+    HiddbgHdlsHandle handle = { .handle = g_state.virt_handle };
+    bool attached = g_state.virt_attached;
+    bool detached_confirmed = false;
+    bool publication_failed = false;
+    u64 loops = 0, last_config = armGetSystemTick(), last_status = 0, last_log = 0;
+    u64 last_sample = 0;
+    bool has_sample = false;
+    unsigned fresh = 0, input_changes = 0, empty = 0, sent = 0, send_failures = 0;
+    HidNpadHandheldState previous = {0};
+    Result first_send_error = 0, send_rc = 0, query_rc = 0;
+    unsigned slots = 0;
+    u32 styles[9] = {0};
 
     while (true) {
-        if (g_hdls_ready && g_state.virt_attached) {
-            HiddbgHdlsState st;
-            memset(&st, 0, sizeof(st));
-
-            st.battery_level = 4;            // full
-            st.flags         = 1;            // BIT(0) IsPowered - stays "powered"
-
-            if (g_state.enabled) {
-                HidNpadHandheldState hh;
-                size_t n = hidGetNpadStatesHandheld(HidNpadIdType_Handheld, &hh, 1);
-                if (n > 0) {
-                    st.buttons        = hh.buttons & ~(HidNpadButton_StickLDown | HidNpadButton_StickLRight);
-                    st.analog_stick_l = hh.analog_stick_l;
-                    st.analog_stick_r = hh.analog_stick_r;
-                }
-            }
-            // else: leave buttons/sticks zeroed - pad stays attached, reports nothing.
-
-            HiddbgHdlsHandle handle = { .handle = g_state.virt_handle };
-            hiddbgSetHdlsState(handle, &st);
+        ++loops;
+        HidNpadHandheldState hh = {0};
+        size_t n = hid_ready ? hidGetNpadStatesHandheld(HidNpadIdType_Handheld, &hh, 1) : 0;
+        if (n > 0) {
+            if (!has_sample || hh.sampling_number != last_sample)
+                ++fresh;
+            if (hh.buttons != previous.buttons ||
+                hh.analog_stick_l.x != previous.analog_stick_l.x ||
+                hh.analog_stick_l.y != previous.analog_stick_l.y ||
+                hh.analog_stick_r.x != previous.analog_stick_r.x ||
+                hh.analog_stick_r.y != previous.analog_stick_r.y)
+                ++input_changes;
+            last_sample = hh.sampling_number;
+            has_sample = true;
+            previous = hh;
+        } else {
+            ++empty;
         }
 
-        // Low-frequency: sync the overlay's toggles in, push status out.
-        if (++tick >= sync_every) {
-            tick = 0;
+        // Keep main's forwarding behavior, including neutral input while disabled.
+        if (g_state.virt_attached && !detached_confirmed) {
+            HiddbgHdlsState state = { .battery_level = 4, .flags = 1 };
+            if (g_state.enabled && n > 0) {
+                state.buttons = hh.buttons & ~(HidNpadButton_StickLDown | HidNpadButton_StickLRight);
+                state.analog_stick_l = hh.analog_stick_l;
+                state.analog_stick_r = hh.analog_stick_r;
+            }
+            send_rc = hiddbgSetHdlsState(handle, &state);
+            ++sent;
+            if (R_FAILED(send_rc)) {
+                if (send_failures == 0)
+                    first_send_error = send_rc;
+                ++send_failures;
+            }
+        }
+
+        u64 now = armGetSystemTick();
+        if (sd_ready && armTicksToNs(now - last_config) >= 200000000ULL) {
+            last_config = now;
+            const bool was_enabled = g_state.enabled;
             phantom_config_load(&g_state);
-            g_state.wireless_count = phantom_count_wireless();
-            phantom_config_save(&g_state);
+            if (!was_enabled && g_state.enabled && detached_confirmed) {
+                attach_rc = phantom_attach_virtual();
+                if (R_SUCCEEDED(attach_rc)) {
+                    handle.handle = g_state.virt_handle;
+                    detached_confirmed = false;
+                    attached = false;
+                }
+                snprintf(line, sizeof(line), "manual_reattach=0x%08x handle=0x%016" PRIx64 "\n",
+                         attach_rc, g_state.virt_handle);
+                diagnostic_log(line);
+                last_status = 0;
+            }
+        }
+        const char *pending_status = NULL;
+        if (last_status == 0 || armTicksToNs(now - last_status) >= 1000000000ULL) {
+            last_status = now;
+            if (g_state.virt_attached) {
+                query_rc = hiddbgIsHdlsVirtualDeviceAttached(g_hdls_session, handle, &attached);
+                if (R_SUCCEEDED(query_rc))
+                    detached_confirmed = !attached;
+            }
+            slots = 0;
+            if (hid_ready) {
+                styles[0] = hidGetNpadStyleSet(HidNpadIdType_Handheld);
+                for (int i = 0; i < 8; ++i) {
+                    styles[i + 1] = hidGetNpadStyleSet((HidNpadIdType)(HidNpadIdType_No1 + i));
+                    slots += styles[i + 1] != 0;
+                }
+            }
+            const char *status = "Detached";
+            if (!hid_ready || !hdls_available || R_FAILED(ids_rc) || R_FAILED(work_rc) ||
+                R_FAILED(attach_rc) || R_FAILED(query_rc))
+                status = "Error";
+            else if (attached)
+                status = send_failures ? "Error" : "Attached";
+
+            pending_status = status;
+        }
+
+        if (last_log == 0 || armTicksToNs(now - last_log) >= 2000000000ULL) {
+            last_log = now;
+            snprintf(line, sizeof(line),
+                     "tick=%" PRIu64 " loops=%" PRIu64 " enabled=%d handheld_n=%zu "
+                     "sample=%" PRIu64 " attrs=0x%x fresh=%u empty=%u input_changes=%u "
+                     "buttons=0x%" PRIx64 " sticks=%d,%d/%d,%d "
+                     "attached=%d query=0x%08x sent=%u send_failures=%u "
+                     "first_send_error=0x%08x last_send=0x%08x slots=%u "
+                     "styles_hh_1to8=%x,%x,%x,%x,%x,%x,%x,%x,%x\n",
+                     now, loops, g_state.enabled, n, hh.sampling_number, hh.attributes,
+                     fresh, empty, input_changes, hh.buttons,
+                     hh.analog_stick_l.x, hh.analog_stick_l.y,
+                     hh.analog_stick_r.x, hh.analog_stick_r.y,
+                     g_state.virt_attached && R_SUCCEEDED(query_rc) ? (int)attached : -1, query_rc,
+                     sent, send_failures, first_send_error, send_rc, slots,
+                     styles[0], styles[1], styles[2], styles[3], styles[4],
+                     styles[5], styles[6], styles[7], styles[8]);
+            diagnostic_log(line);
+            fresh = empty = input_changes = sent = send_failures = 0;
+            first_send_error = 0;
+        }
+
+        if (sd_ready && pending_status) {
+            const bool saved = phantom_status_save(now, pending_status, slots);
+            if (!saved && !publication_failed)
+                diagnostic_log("status.ini publication failed\n");
+            publication_failed = !saved;
         }
 
         svcSleepThread(PHANTOM_POLL_INTERVAL_NS);
     }
-
-    // Unreachable in normal operation; kept for correctness.
-    phantom_detach_virtual();
-    if (g_hdls_ready)
-        hiddbgReleaseHdlsWorkBuffer(g_hdls_session);
-    return 0;
 }

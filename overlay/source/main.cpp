@@ -2,83 +2,86 @@
 
 #include <exception_wrap.hpp>
 #include <tesla.hpp>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
 #define PHANTOM_CONFIG_PATH "/config/phantomctrl/config.ini"
 
-struct PhantomState {
+static constexpr const char *STATUS_PATH = "/config/phantomctrl/status.ini";
+
+static bool loadEnabled() {
+    FILE *file = fopen(PHANTOM_CONFIG_PATH, "r");
+    if (!file)
+        return true;
     bool enabled = true;
-    bool virt_attached = false;
-    u64 virt_handle = 0;
-    u32 wireless_count = 0;
-};
-
-static PhantomState g_state;
-
-static bool parse_bool(const char *v) {
-    return v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y';
-}
-
-static bool loadPhantomState() {
-    FILE *f = fopen(PHANTOM_CONFIG_PATH, "r");
-    if (!f) return false;
-
     char line[128];
-    while (fgets(line, sizeof(line), f)) {
-        char *eq = strchr(line, '=');
-        if (!eq) continue;
-        *eq = '\0';
-        const char *key = line;
-        const char *val = eq + 1;
-
-        if (strncmp(key, "enabled", 7) == 0)
-            g_state.enabled = parse_bool(val);
-        else if (strncmp(key, "virt_attached", 13) == 0)
-            g_state.virt_attached = parse_bool(val);
-        else if (strncmp(key, "virt_handle", 11) == 0) {
-            char *end;
-            g_state.virt_handle = strtoull(val, &end, 16);
-        }
-        else if (strncmp(key, "wireless_count", 14) == 0) {
-            char *end;
-            g_state.wireless_count = strtoul(val, &end, 10);
-        }
+    while (fgets(line, sizeof(line), file)) {
+        if (strncmp(line, "enabled=", 8) == 0 && line[8] != '\0')
+            enabled = strchr("1tTyY", line[8]) != nullptr;
     }
-    fclose(f);
-    return true;
+    fclose(file);
+    return enabled;
 }
 
-static void savePhantomState() {
-    FILE *f = fopen(PHANTOM_CONFIG_PATH, "w");
-    if (!f) return;
+static bool saveEnabled(bool enabled) {
+    FILE *file = fopen(PHANTOM_CONFIG_PATH, "w");
+    if (!file)
+        return false;
+    const int written = fprintf(file, "enabled=%d\n", enabled);
+    const int closed = fclose(file);
+    return written >= 0 && closed == 0;
+}
 
-    fprintf(f, "enabled=%d\n", g_state.enabled ? 1 : 0);
-    fclose(f);
+static bool loadStatus(char (&status)[16], unsigned &slots) {
+    FILE *file = fopen(STATUS_PATH, "r");
+    if (!file)
+        return false;
+    char line[128];
+    bool complete = fgets(line, sizeof(line), file) && fgetc(file) == EOF && !ferror(file);
+    fclose(file);
+    if (!complete)
+        return false;
+
+    u64 tick = 0;
+    int end = 0;
+    if (sscanf(line, "v1.0.3-diagnostic %" SCNu64 " %15s %u end%n",
+               &tick, status, &slots, &end) != 3 ||
+        end == 0 || strcmp(line + end, "\n") != 0 || slots > 8)
+        return false;
+    const u64 now = armGetSystemTick();
+    return tick <= now && armTicksToNs(now - tick) < 4000000000ULL &&
+           (!strcmp(status, "Attached") || !strcmp(status, "Detached") || !strcmp(status, "Error"));
 }
 
 class PhantomCtrlMenu : public tsl::Gui {
 private:
     tsl::elm::ListItem* m_toggleItem;
     tsl::elm::ListItem* m_statusItem;
-    tsl::elm::ListItem* m_wirelessItem;
+    tsl::elm::ListItem* m_slotsItem;
+    bool m_enabled = true;
+    bool m_writeError = false;
+    u64 m_lastPoll = 0;
 
 public:
-    PhantomCtrlMenu() : m_toggleItem(nullptr), m_statusItem(nullptr), m_wirelessItem(nullptr) {}
+    PhantomCtrlMenu() : m_toggleItem(nullptr), m_statusItem(nullptr), m_slotsItem(nullptr) {}
 
     virtual tsl::elm::Element* createUI() override {
         auto *list = new tsl::elm::List();
 
         list->addItem(new tsl::elm::CategoryHeader("PhantomCtrl"));
 
+        m_enabled = loadEnabled();
         m_toggleItem = new tsl::elm::ListItem("Enabled");
-        m_toggleItem->setValue(g_state.enabled ? "ON" : "OFF");
+        m_toggleItem->setValue(m_enabled ? "ON" : "OFF");
         m_toggleItem->setClickListener([this](u64 keys) {
             if (keys & KEY_A) {
-                g_state.enabled = !g_state.enabled;
-                savePhantomState();
-                m_toggleItem->setValue(g_state.enabled ? "ON" : "OFF");
+                m_writeError = !saveEnabled(!m_enabled);
+                if (!m_writeError)
+                    m_enabled = !m_enabled;
+                m_lastPoll = 0;
+                m_toggleItem->setValue(m_enabled ? "ON" : "OFF");
                 return true;
             }
             return false;
@@ -86,15 +89,11 @@ public:
         list->addItem(m_toggleItem);
 
         m_statusItem = new tsl::elm::ListItem("Status");
-        std::string status = (g_state.virt_attached) 
-            ? ("Handle: 0x" + std::to_string(g_state.virt_handle)) 
-            : "Detached";
-        m_statusItem->setValue(status);
         list->addItem(m_statusItem);
 
-        m_wirelessItem = new tsl::elm::ListItem("Wireless Pads");
-        m_wirelessItem->setValue(std::to_string(g_state.wireless_count));
-        list->addItem(m_wirelessItem);
+        m_slotsItem = new tsl::elm::ListItem("Observed slots");
+        list->addItem(m_slotsItem);
+        update();
 
         auto *rootFrame = new tsl::elm::HeaderOverlayFrame(97);
         rootFrame->setContent(list);
@@ -103,18 +102,18 @@ public:
     }
 
     virtual void update() override {
-        bool changed = loadPhantomState();
-        if (changed) {
-            if (m_toggleItem)
-                m_toggleItem->setValue(g_state.enabled ? "ON" : "OFF");
-            if (m_statusItem) {
-                std::string status = (g_state.virt_attached) 
-                    ? ("Handle: 0x" + std::to_string(g_state.virt_handle)) 
-                    : "Detached";
-                m_statusItem->setValue(status);
-            }
-            if (m_wirelessItem)
-                m_wirelessItem->setValue(std::to_string(g_state.wireless_count));
+        const u64 now = armGetSystemTick();
+        if (m_lastPoll != 0 && armTicksToNs(now - m_lastPoll) < 250000000ULL)
+            return;
+        m_lastPoll = now;
+        char status[16];
+        unsigned slots = 0;
+        if (loadStatus(status, slots)) {
+            m_statusItem->setValue(m_writeError ? "Config error" : status);
+            m_slotsItem->setValue(std::to_string(slots));
+        } else {
+            m_statusItem->setValue(m_writeError ? "Config error" : "No data");
+            m_slotsItem->setValue("-");
         }
     }
 
