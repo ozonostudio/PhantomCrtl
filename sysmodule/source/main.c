@@ -147,8 +147,10 @@ int main(void)
              PHANTOM_BUILD, firmware >> 16, (firmware >> 8) & 255, firmware & 255,
              sm_rc, setsys_rc, firmware_rc, hid_rc, hiddbg_rc, fs_rc, mount_rc);
     const bool sd_ready = R_SUCCEEDED(sm_rc) && R_SUCCEEDED(fs_rc) && R_SUCCEEDED(mount_rc);
-    if (sd_ready)
+    if (sd_ready) {
+        mkdir("/config", 0777);
         mkdir("/config/phantomctrl", 0777);
+    }
     diagnostic_log(line);
 
     if (R_FAILED(sm_rc))

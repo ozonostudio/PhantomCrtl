@@ -6,10 +6,19 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/stat.h>
 
 #define PHANTOM_CONFIG_PATH "/config/phantomctrl/config.ini"
 
 static constexpr const char *STATUS_PATH = "/config/phantomctrl/status.ini";
+static constexpr u64 PHANTOM_PROGRAM_ID = 0x0100000000504843ULL;
+
+static bool g_pmshellReady = false;
+
+static bool isModuleRunning() {
+    u64 pid = 0;
+    return R_SUCCEEDED(pmdmntGetProcessId(&pid, PHANTOM_PROGRAM_ID)) && pid != 0;
+}
 
 static bool loadEnabled() {
     FILE *file = fopen(PHANTOM_CONFIG_PATH, "r");
@@ -26,6 +35,9 @@ static bool loadEnabled() {
 }
 
 static bool saveEnabled(bool enabled) {
+    // The folder may not exist yet if the sysmodule has never started.
+    mkdir("/config", 0777);
+    mkdir("/config/phantomctrl", 0777);
     FILE *file = fopen(PHANTOM_CONFIG_PATH, "w");
     if (!file)
         return false;
@@ -60,12 +72,13 @@ private:
     tsl::elm::ListItem* m_toggleItem;
     tsl::elm::ListItem* m_statusItem;
     tsl::elm::ListItem* m_slotsItem;
+    tsl::elm::ListItem* m_launchItem;
     bool m_enabled = true;
     bool m_writeError = false;
     u64 m_lastPoll = 0;
 
 public:
-    PhantomCtrlMenu() : m_toggleItem(nullptr), m_statusItem(nullptr), m_slotsItem(nullptr) {}
+    PhantomCtrlMenu() : m_toggleItem(nullptr), m_statusItem(nullptr), m_slotsItem(nullptr), m_launchItem(nullptr) {}
 
     virtual tsl::elm::Element* createUI() override {
         auto *list = new tsl::elm::List();
@@ -93,6 +106,33 @@ public:
 
         m_slotsItem = new tsl::elm::ListItem("Observed slots");
         list->addItem(m_slotsItem);
+
+        // Launch through pm directly and show the raw result code.
+        m_launchItem = new tsl::elm::ListItem("Start module");
+        m_launchItem->setClickListener([this](u64 keys) {
+            if (!(keys & KEY_A))
+                return false;
+            char value[32];
+            if (!g_pmshellReady) {
+                snprintf(value, sizeof(value), "pm:shell unavailable");
+            } else if (isModuleRunning()) {
+                snprintf(value, sizeof(value), "Already running");
+            } else {
+                const NcmProgramLocation location = { .program_id = PHANTOM_PROGRAM_ID,
+                                                      .storageID = NcmStorageId_None };
+                u64 pid = 0;
+                const Result rc = pmshellLaunchProgram(0, &location, &pid);
+                if (R_SUCCEEDED(rc))
+                    snprintf(value, sizeof(value), "OK pid %" PRIu64, pid);
+                else
+                    snprintf(value, sizeof(value), "0x%08x %04u-%04u", rc,
+                             2000 + R_MODULE(rc), R_DESCRIPTION(rc));
+            }
+            m_launchItem->setValue(value);
+            m_lastPoll = 0;
+            return true;
+        });
+        list->addItem(m_launchItem);
         update();
 
         auto *rootFrame = new tsl::elm::HeaderOverlayFrame(97);
@@ -112,7 +152,9 @@ public:
             m_statusItem->setValue(m_writeError ? "Config error" : status);
             m_slotsItem->setValue(std::to_string(slots));
         } else {
-            m_statusItem->setValue(m_writeError ? "Config error" : "No data");
+            // Tell apart "no process" from "process alive but not reporting".
+            m_statusItem->setValue(m_writeError ? "Config error" :
+                                   isModuleRunning() ? "Running, no data" : "Not running");
             m_slotsItem->setValue("-");
         }
     }
@@ -128,6 +170,15 @@ public:
 
 class PhantomCtrlOverlay : public tsl::Overlay {
 public:
+    virtual void initServices() override {
+        g_pmshellReady = R_SUCCEEDED(pmshellInitialize());
+    }
+
+    virtual void exitServices() override {
+        if (g_pmshellReady)
+            pmshellExit();
+    }
+
     virtual std::unique_ptr<tsl::Gui> loadInitialGui() override {
         return initially<PhantomCtrlMenu>();
     }

@@ -10,6 +10,7 @@ sysmodule/*.elf
 sysmodule/*.nsp
 sysmodule/*.nso
 sysmodule/*.map
+*.npdm
 overlay/build/
 overlay/*.elf
 overlay/*.ovl
